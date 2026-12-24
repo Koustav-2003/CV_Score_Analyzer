@@ -23,6 +23,12 @@ div[data-testid="stExpander"] summary:hover {color: #bcb2ff;}
 .stTabs [data-baseweb="tab"] {border-radius: 9px 9px 0 0; padding: 10px 16px; color: #b8c5db;}
 .stTabs [aria-selected="true"] {color: #c8bfff !important;}
 div.stButton > button[kind="primaryFormSubmit"], div.stButton > button[kind="primary"] {border-radius: 10px; background: #7865f5; border: 0; font-weight: 650;}
+header[data-testid="stHeader"] {
+    background-color: #0b1020;
+}
+[data-testid="stToolbar"] {
+    display: none;
+}
 </style>
 """, unsafe_allow_html=True)
 
