@@ -80,7 +80,14 @@ def rank_chunks(query_vector, chunk_vectors, chunks, top_k=3):
     if len(chunks) != len(chunk_vectors):
         raise AnalysisError("Embedding count does not match the CV passages.")
     ranked = sorted(((cosine(query_vector, v), i) for i,v in enumerate(chunk_vectors)), reverse=True)
-    return [{"id": f"C{i+1}", "text": chunks[i], "similarity": round(score, 3)} for score,i in ranked[:top_k]]
+    return [
+    {
+        "id": f"C{i+1}",
+        "text": chunks[i],
+        "similarity": round(float(score), 3),
+    }
+    for score, i in ranked[:top_k]
+]
 
 def config():
     providers = (
