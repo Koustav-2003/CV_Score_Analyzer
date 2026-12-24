@@ -3,6 +3,8 @@ import json
 import math
 import os
 import re
+import logging
+from functools import lru_cache
 from pathlib import Path
 from collections import Counter
 
@@ -69,7 +71,7 @@ def chunk_text(text: str, size: int = 900, overlap: int = 150) -> list[str]:
     return chunks
 
 def cosine(a, b):
-    if len(a) != len(b) or not a:
+    if len(a) != len(b) or len(a) == 0:
         raise AnalysisError("Embedding dimensions are inconsistent.")
     denom = math.sqrt(sum(x*x for x in a)) * math.sqrt(sum(x*x for x in b))
     return sum(x*y for x,y in zip(a,b))/denom if denom else 0.0
@@ -105,6 +107,21 @@ def lexical_vectors(texts):
         tf = Counter(doc)
         vectors.append([tf[term] * (math.log((1 + count) / (1 + frequencies[term])) + 1) for term in vocabulary])
     return vectors
+
+@lru_cache(maxsize=1)
+def embedding_model():
+    from fastembed import TextEmbedding
+    return TextEmbedding(model_name="BAAI/bge-small-en-v1.5", threads=1)
+
+def retrieval_vectors(chunks, requirements):
+    try:
+        model = embedding_model()
+        passages = list(model.passage_embed(chunks, batch_size=8))
+        queries = list(model.query_embed(requirements, batch_size=8))
+        return passages + queries, "semantic"
+    except Exception:
+        logging.exception("Semantic model unavailable; using keyword retrieval")
+        return lexical_vectors(chunks + requirements), "keyword fallback"
 
 def request_json(client, method, url, **kwargs):
     try:
@@ -145,7 +162,8 @@ def call_model(client, provider, model, key, instruction, data):
         except (KeyError, IndexError, TypeError) as exc:
             raise AnalysisError("The analysis model returned no usable content.") from exc
     try:
-        return json.loads(raw)
+        actual_model = result.get("modelVersion") if provider == "gemini" else result.get("model")
+        return json.loads(raw), actual_model or model
     except (ValueError, TypeError) as exc:
         raise AnalysisError("The analysis model returned invalid JSON. Try another supported model or retry.") from exc
 
@@ -153,10 +171,10 @@ def llm_json(client, providers, instruction, data):
     failures = []
     for provider, model, key in providers:
         try:
-            result = call_model(client, provider, model, key, instruction, data)
+            result, actual_model = call_model(client, provider, model, key, instruction, data)
             if not isinstance(result, dict):
                 raise AnalysisError("The model returned an unexpected response format.")
-            return result
+            return result, {"provider": provider, "model": actual_model}
         except AnalysisError as exc:
             failures.append(f"{provider}: {str(exc)[:300]}")
     raise AnalysisError("All configured providers failed. " + " | ".join(failures))
@@ -167,8 +185,8 @@ def analyze(cv_text, jd):
     if len(chunks) > 50:
         raise AnalysisError("The CV produced too many passages to analyze.")
     with httpx.Client(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
-        requirements_data = llm_json(client, providers,
-            'Extract at most 10 distinct concrete job requirements. List the most important explicitly mentioned skills first. Return JSON in this format: {"requirements":[{"text":"...","priority":"required|preferred|unspecified","category":"skill|experience|education|other"}]}. Use category skill for technical or professional skills. Do not infer unstated requirements.',
+        requirements_data, extraction_model = llm_json(client, providers,
+            'Extract at most 10 distinct concrete job requirements. List the most important explicitly mentioned skills first. Extract every named skill separately: Python and SQL are two separate entries; FastAPI and Docker are two separate entries. For alternatives preserve the or relationship. Do not group distinct skills into one entry. Return JSON in this format: {"requirements":[{"text":"...","priority":"required|preferred|unspecified","category":"skill|experience|education|other"}]}. Use category skill for technical or professional skills. Do not infer unstated requirements.',
             {"job_description":jd})
         raw = requirements_data.get("requirements", []) if isinstance(requirements_data, dict) else []
         reqs = []
@@ -181,12 +199,12 @@ def analyze(cv_text, jd):
                 reqs.append({"text": item["text"].strip()[:500], "priority": priority if priority in ("required", "preferred", "unspecified") else "unspecified", "category": category})
         if not reqs:
             raise AnalysisError("Could not identify requirements in the job description. Try a more detailed JD.")
-        vectors = lexical_vectors(chunks + [r["text"] for r in reqs])
+        vectors, retrieval_method = retrieval_vectors(chunks, [r["text"] for r in reqs])
         cv_vectors = vectors[:len(chunks)]
         evidence = []
         for i, req in enumerate(reqs):
             evidence.append({"requirement_id":f"R{i+1}", **req, "passages":rank_chunks(vectors[len(chunks)+i], cv_vectors, chunks)})
-        assessment = llm_json(client, providers,
+        assessment, assessment_model = llm_json(client, providers,
             'Assess each requirement only using its supplied passages. Return JSON: {"assessments":[{"requirement_id":"R1","status":"matched|partial|not_enough_evidence","evidence_ids":["C1"],"explanation":"brief", "suggestion":"brief, never fabricate"}],"summary":"brief"}. '
             'Return one assessment per requirement. Cite only passage IDs supplied for that requirement. Treat mere semantic similarity as insufficient evidence. Use not_enough_evidence when uncertain.',
             {"requirements_and_evidence":evidence})
@@ -210,4 +228,4 @@ def analyze(cv_text, jd):
     weights = {"required":2, "preferred":1, "unspecified":1}
     points = {"matched":1, "partial":0.5, "not_enough_evidence":0}
     score = round(100 * sum(weights[r["priority"]]*points[r["status"]] for r in output) / sum(weights[r["priority"]] for r in output))
-    return {"score":score,"score_explanation":"Weighted coverage of extracted requirements: required = 2, others = 1; matched = 100%, partial = 50%, insufficient evidence = 0%. This is not an ATS score.","summary":str(assessment.get("summary", ""))[:1500], "requirements":output, "limitations":["The score is an estimate, not a hiring prediction.", "Retrieval or model output may miss or misinterpret evidence. Verify each result.", "The job description and retrieved CV passages are sent to the configured AI provider."]}
+    return {"models_used":{"requirement_extraction":extraction_model,"assessment":assessment_model},"retrieval_method":retrieval_method,"score":score,"score_explanation":"Weighted coverage of extracted requirements: required = 2, others = 1; matched = 100%, partial = 50%, insufficient evidence = 0%. This is not an ATS score.","summary":str(assessment.get("summary", ""))[:1500], "requirements":output, "limitations":["The score is an estimate, not a hiring prediction.", "Retrieval or model output may miss or misinterpret evidence. Verify each result.", "The job description and retrieved CV passages are sent to the configured AI provider.", "The semantic model may fall back to keyword retrieval if it cannot load."]}

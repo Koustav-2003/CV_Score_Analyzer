@@ -33,12 +33,13 @@ class CoreTests(unittest.TestCase):
             core.parse_cv("cv.txt", data)
 
     @patch.dict(os.environ, {"GEMINI_API_KEY":"test"}, clear=True)
+    @patch("backend.app.core.retrieval_vectors", side_effect=lambda chunks, reqs: ([[1.0, 0.0]] * (len(chunks) + len(reqs)), "semantic"))
     @patch("backend.app.core.httpx.Client")
     @patch("backend.app.core.llm_json")
-    def test_report_rejects_unretrieved_evidence(self, llm, client):
+    def test_report_rejects_unretrieved_evidence(self, llm, client, retrieval):
         llm.side_effect = [
-            {"requirements":[{"text":"Python experience", "priority":"required"}]},
-            {"assessments":[{"requirement_id":"R1", "status":"matched", "evidence_ids":["C999"], "explanation":"claimed"}]},
+            ({"requirements":[{"text":"Python experience", "priority":"required"}]}, {"provider":"gemini", "model":"test"}),
+            ({"assessments":[{"requirement_id":"R1", "status":"matched", "evidence_ids":["C999"], "explanation":"claimed"}]}, {"provider":"groq", "model":"test"}),
         ]
         report = core.analyze("Python developer with experience in backend applications. " * 3, "Python experience required.")
         self.assertEqual(report["score"], 0)

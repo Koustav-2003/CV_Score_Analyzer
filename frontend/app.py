@@ -1,4 +1,9 @@
 import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 import requests
 import streamlit as st
@@ -7,6 +12,8 @@ st.set_page_config(page_title="CV Score Analyzer", page_icon="✦", layout="wide
 
 st.markdown("""
 <style>
+header[data-testid="stHeader"] {background-color: #0b1020;}
+[data-testid="stToolbar"] {display: none;}
 .stApp {background: #0b1020; color: #e8edf9;}
 .block-container {max-width: 1120px; padding-top: 2.8rem; padding-bottom: 4rem;}
 h1, h2, h3 {letter-spacing: -0.035em;}
@@ -23,24 +30,47 @@ div[data-testid="stExpander"] summary:hover {color: #bcb2ff;}
 .stTabs [data-baseweb="tab"] {border-radius: 9px 9px 0 0; padding: 10px 16px; color: #b8c5db;}
 .stTabs [aria-selected="true"] {color: #c8bfff !important;}
 div.stButton > button[kind="primaryFormSubmit"], div.stButton > button[kind="primary"] {border-radius: 10px; background: #7865f5; border: 0; font-weight: 650;}
-header[data-testid="stHeader"] {
-    background-color: #0b1020;
-}
-[data-testid="stToolbar"] {
-    display: none;
-}
 </style>
 """, unsafe_allow_html=True)
-
-st.markdown('<div class="hero-label">✦ Intelligent CV analysis</div>', unsafe_allow_html=True)
-st.markdown('<div class="hero-title">Make your experience<br>stand out.</div>', unsafe_allow_html=True)
-st.markdown('<div class="hero-subtitle">See how your CV aligns with a role, explore the evidence, and find areas to strengthen.</div>', unsafe_allow_html=True)
 
 try:
     secret_url = st.secrets.get("BACKEND_URL", "")
 except Exception:
     secret_url = ""
 backend_url = (os.getenv("BACKEND_URL") or secret_url or "http://localhost:8000").rstrip("/")
+try:
+    secret_token = st.secrets.get("API_ACCESS_TOKEN", "")
+except Exception:
+    secret_token = ""
+api_token = os.getenv("API_ACCESS_TOKEN") or secret_token
+
+header, info = st.columns([8, 1], vertical_alignment="center")
+with header:
+    st.markdown('<div class="hero-label">✦ Intelligent CV analysis</div>', unsafe_allow_html=True)
+with info:
+    with st.popover("ⓘ Info"):
+        st.markdown("**Analysis models**")
+        if st.button("Show configured models"):
+            try:
+                response = requests.get(f"{backend_url}/model-info", timeout=10)
+                response.raise_for_status()
+                st.session_state["model_info"] = response.json().get("models", [])
+            except (requests.RequestException, ValueError, AttributeError):
+                st.session_state.pop("model_info", None)
+                st.error("Could not load model information. Check that the backend is running.")
+        if "model_info" in st.session_state:
+            models = st.session_state["model_info"]
+            if models:
+                for model in models:
+                    st.write(f"**{model['role'].title()}:** {model['provider'].title()} · `{model['model']}`")
+                if len(models) == 1:
+                    st.caption("No backup is configured. Add another provider key to enable fallback.")
+            else:
+                st.caption("No provider keys are configured.")
+        st.caption("Models are tried in this order. The selected model can differ for each stage. OpenRouter's free router chooses an available model.")
+
+st.markdown('<div class="hero-title">Make your experience<br>stand out.</div>', unsafe_allow_html=True)
+st.markdown('<div class="hero-subtitle">See how your CV aligns with a role, explore the evidence, and find areas to strengthen.</div>', unsafe_allow_html=True)
 
 with st.form("analyze"):
     st.subheader("Start your analysis")
@@ -62,6 +92,7 @@ if submit:
                     f"{backend_url}/analyze",
                     files={"cv": (cv.name, cv.getvalue(), cv.type or "application/octet-stream")},
                     data={"job_description": jd, "consent": "true"},
+                    headers={"X-API-Token": api_token} if api_token else {},
                     timeout=(20, 220),
                 )
             if not response.ok:
@@ -129,6 +160,12 @@ if report:
     partial_col.metric("Partial matches", partial)
     attention_col.metric("Needs attention", attention)
     st.caption(report.get("score_explanation", ""))
+    models_used = report.get("models_used", {})
+    with st.expander("Analysis details"):
+        st.write(f"Retrieval: {report.get('retrieval_method', 'not reported')}")
+        for stage, model_info in models_used.items():
+            st.write(f"{stage.replace('_', ' ').title()}: {model_info.get('provider', 'unknown')} · {model_info.get('model', 'unknown')}")
+        st.caption("Model names are reported by the provider when available; routed models can vary.")
     if report.get("summary"):
         st.write(report["summary"])
 
@@ -140,9 +177,30 @@ if report:
     else:
         st.info("No skills were identified separately in this job description.")
 
-    st.markdown("### Requirement analysis")
-    st.markdown('<p class="section-note">Select a category, then open any requirement for the evidence and suggestions.</p>', unsafe_allow_html=True)
-    display_groups(requirements, "requirements")
+    st.markdown("### Suggestions for your CV")
+    st.markdown('<p class="section-note">Up to four ways to make your experience clearer and more relevant to this role.</p>', unsafe_allow_html=True)
+    suggestions = [
+        item for item in requirements
+        if isinstance(item.get("suggestion"), str) and item["suggestion"].strip()
+    ]
+    status_order = {"not_enough_evidence": 0, "partial": 1, "matched": 2}
+    priority_order = {"required": 0, "unspecified": 1, "preferred": 2}
+    suggestions.sort(key=lambda item: (
+        status_order.get(item.get("status"), 3),
+        priority_order.get(item.get("priority"), 3),
+    ))
+    suggestions = suggestions[:4]
+    if suggestions:
+        columns = st.columns(2)
+        for index, item in enumerate(suggestions):
+            with columns[index % 2]:
+                with st.container(border=True):
+                    st.markdown(f"**{item.get('requirement', 'CV improvement')}**")
+                    st.write(item["suggestion"])
+                    st.caption(f"Priority: {str(item.get('priority', 'unspecified')).title()}")
+    else:
+        st.info("No suggestions were returned for this analysis.")
+    st.caption("Only add skills or experience you actually have.")
 
     with st.expander("About this analysis"):
         for note in report.get("limitations", []):
